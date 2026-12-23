@@ -1,11 +1,11 @@
-name: Build Android APK and Release
+name: Auto Build & Release APK
 
 on:
   push:
-    branches: [main]
+    branches: [ main ]
     paths:
-      - '*.zip'                 # repo root-er zip change hole-i chalbe
-  workflow_dispatch:
+      - '*.zip'
+  workflow_dispatch: {}
 
 permissions:
   contents: write
@@ -14,67 +14,55 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repo
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      - name: Find and unzip source zip (any name) from repo root
+        run: |
+          set -e
+          ZIP_FILE=$(ls *.zip 2>/dev/null | head -n 1)
+          if [ -z "$ZIP_FILE" ]; then
+            echo "Root e kono .zip file paoa jaini!"
+            exit 1
+          fi
+          echo "Using zip: $ZIP_FILE"
+          unzip -o "$ZIP_FILE" -d .
+          echo "ZIP_FILE=$ZIP_FILE" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
-
-      - name: Unzip project from repo root
+      - name: Accept Android SDK licenses & install packages
         run: |
-          COUNT=$(ls -1 *.zip 2>/dev/null | wc -l)
-          if [ "$COUNT" -ne 1 ]; then
-            echo "Root e thik 1ta .zip thakte hobe (ekhon: $COUNT)"; exit 1
-          fi
-          ZIP=$(ls -1 *.zip)
-          echo "Using: $ZIP"
-          unzip -q "$ZIP" -d _src
-          SETTINGS=$(find _src -maxdepth 3 \( -name settings.gradle.kts -o -name settings.gradle \) | head -n 1)
-          if [ -z "$SETTINGS" ]; then echo "Zip er bhitore settings.gradle.kts pawa jayni"; exit 1; fi
-          echo "APP_DIR=$(dirname "$SETTINGS")" >> "$GITHUB_ENV"
+          yes | sdkmanager --licenses || true
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
-      - name: Prepare signing key
-        env:
-          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
-          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
-          KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build signed release APK (optimized)
         run: |
-          KS="$RUNNER_TEMP/release.jks"
-          if [ -n "$KS_B64" ]; then
-            echo "$KS_B64" | base64 -d > "$KS"
-            PASS="$KS_PASS"; ALIAS="$KS_ALIAS"
-          else
-            PASS="pw$(date +%s%N)"; ALIAS="release"
-            keytool -genkeypair -keystore "$KS" -storepass "$PASS" -keypass "$PASS" \
-              -alias "$ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Simple Browser"
-          fi
-          echo "::add-mask::$PASS"
-          {
-            echo "KEYSTORE_PATH=$KS"
-            echo "KEYSTORE_PASSWORD=$PASS"
-            echo "KEY_ALIAS=$ALIAS"
-            echo "KEY_PASSWORD=$PASS"
-          } >> "$GITHUB_ENV"
+          gradle :app:assembleRelease --no-daemon
 
-      - name: Build optimized release APK (R8 + shrink resources)
-        working-directory: ${{ env.APP_DIR }}
-        run: gradle assembleRelease --no-daemon --stacktrace
-
-      - name: Collect APK
+      - name: Locate built APK
+        id: apk
         run: |
-          mkdir -p dist
-          cp "$APP_DIR/app/build/outputs/apk/release/app-release.apk" "dist/SimpleBrowser-v1.0.${{ github.run_number }}.apk"
-          ls -lh dist
+          APK_PATH=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          echo "path=$APK_PATH" >> "$GITHUB_OUTPUT"
+          echo "Built APK: $APK_PATH"
 
-      - name: Publish release
+      - name: Verify APK signature
+        run: |
+          ${ANDROID_HOME}/build-tools/34.0.0/apksigner verify --verbose "${{ steps.apk.outputs.path }}"
+
+      - name: Create GitHub Release with APK
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: Simple Browser v1.0.${{ github.run_number }}
-          generate_release_notes: true
-          files: dist/*.apk
+          tag_name: build-${{ github.run_number }}
+          name: Auto Release #${{ github.run_number }}
+          files: ${{ steps.apk.outputs.path }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
